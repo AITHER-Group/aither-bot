@@ -491,10 +491,15 @@ function getHolidayGreeting(holiday, langCode, year) {
 // ============================================================
 // === AJOUT 4/4 : CRON VŒUX PROACTIFS (toutes les 60s) ===
 // ============================================================
-// Envoie à chaque user (dans SA timezone) entre 9h et 21h le jour
-// de la fête, UNE seule fois, avec coordination Upstash.
-const HOLIDAY_SEND_HOUR_START = 9;
-const HOLIDAY_SEND_HOUR_END = 21;
+// Option A+B : tentative à minuit pile (00h00), puis rattrapage
+// automatique jusqu'à 08h59 si le bot était down ou si l'envoi a
+// échoué à minuit. Le cron tente toutes les 60s → l'envoi part à
+// 00h00 si possible, sinon dès que le bot revient dans la fenêtre.
+//
+// Après 08h59 : plus d'envoi proactif → l'user recevra le vœu
+// quand il écrira (via Vercel, toujours actif).
+const HOLIDAY_SEND_HOUR_START = 0;   // 00h00 (minuit)
+const HOLIDAY_SEND_HOUR_END = 8;     // 08h59 max (fallback matin)
 
 let holidayCronInterval = null;
 let HOLIDAY_CRON_RUNNING = false;
@@ -522,12 +527,14 @@ async function checkHolidaysForAllUsers(sock) {
         const lang = mem.lang || "fr";
         const wish = getHolidayGreeting(h, lang, di.year);
         if (!wish) continue;
-        console.log(`[HOLIDAY] Envoi proactif ${h.key} → ${phone.slice(-4)} (TZ: ${tz}, ${hour}h)`);
+        // Log pour distinguer minuit strict vs fallback
+        const isMinuit = hour === 0;
+        console.log(`[HOLIDAY] ${isMinuit ? "🎯 Minuit" : "🔄 Fallback"} → ${h.key} pour ${phone.slice(-4)} (TZ: ${tz}, ${di.timeStr})`);
         await sendMessageSafe(sock, jid, { text: wish });
         await upstashSet(key, "1");
         console.log(`[HOLIDAY] ✅ Envoyé et marqué → ${phone.slice(-4)}`);
       } catch (e) {
-        console.log(`[HOLIDAY] Échec ${phone.slice(-4)}: ${e.message}`);
+        console.log(`[HOLIDAY] Échec ${phone.slice(-4)}: ${e.message} (retry au prochain tick si dans la fenêtre)`);
       }
     }
   } catch (e) {
@@ -539,7 +546,9 @@ async function checkHolidaysForAllUsers(sock) {
 
 function startHolidayCron(sock) {
   if (holidayCronInterval) return;
-  console.log("🎄 Cron vœux de fêtes démarré (check toutes les 60s)");
+  console.log("🎄 Cron vœux de fêtes démarré (A+B : minuit prioritaire + fallback jusqu'à 08h59, check toutes les 60s)");
+  // Premier tick immédiat pour rattraper si on vient de reconnecter à minuit
+  checkHolidaysForAllUsers(sock);
   holidayCronInterval = setInterval(() => checkHolidaysForAllUsers(sock), 60000);
 }
 
