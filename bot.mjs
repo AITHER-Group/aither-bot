@@ -992,6 +992,15 @@ function cleanAitherReply(raw) {
   }
 }
 
+// Vercel refuse les requêtes de plus de 4,5 Mo (le base64 ajoute ~33 % au fichier)
+const AITHER_MAX_BODY_BYTES = 4500000;
+function getFileTooLargeMessage(lang) {
+  if (lang === "ht") return "Fichye sa a twò lou 😔\n\nMwen ka li fichye ki rive anviwon 3 Mo. Voye yon fichye ki pi piti (pou yon videyo, koupe l pi kout).";
+  if (lang === "en") return "This file is too large 😔\n\nI can read files up to about 3 MB. Send a smaller one (for a video, trim it shorter).";
+  if (lang === "es") return "Este archivo es demasiado pesado 😔\n\nPuedo leer archivos de hasta unos 3 MB. Envía uno más ligero (si es un video, recórtalo).";
+  return "Ce fichier est trop lourd 😔\n\nJe peux lire des fichiers jusqu'à environ 3 Mo. Envoie un fichier plus léger (pour une vidéo, raccourcis-la).";
+}
+
 // ===== FIX AUTH + LOG BODY 401 + BYPASS VERCEL =====
 async function askAither(jid, text, mediaBuffer = null, mediaType = null, memoryContext = "") {
   const prevHistory = histories.get(jid) || [];
@@ -1024,10 +1033,13 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null, memory
       headers["x-vercel-set-bypass-cookie"] = "true";
     }
 
+    const payload = JSON.stringify(body);
+    if (mediaBuffer && Buffer.byteLength(payload) > AITHER_MAX_BODY_BYTES) throw new Error("FILE_TOO_LARGE");
+
     const response = await fetch(AITHER_URL, {
       method: "POST",
       headers,
-      body: JSON.stringify(body),
+      body: payload,
       signal: controller.signal
     });
 
@@ -1302,6 +1314,13 @@ async function processSingleMessage(sock, msg) {
     if (chatResult.status === "rejected") {
       console.log("⚠️ askAither échoué:", chatResult.reason?.message);
       await stopTyping();
+      const errorMessage = chatResult.reason?.message || "";
+      // Fichier trop lourd : pas de mise en attente, le renvoyer échouerait encore
+      if (mediaType && (errorMessage === "FILE_TOO_LARGE" || errorMessage.startsWith("AITHER_413"))) {
+        await sendMessageSafe(sock, replyJid, { text: getFileTooLargeMessage(userLang) });
+        addStat('whatsapp', mod.suspect || false, text.trim(), mod);
+        return;
+      }
       addPending(jid, text.trim(), mediaType);
       const failMsg = userLang === "ht" ? "Mwen te gen yon ti pwoblèm ak sèvè a 😔\n\nVoye mesaj ou a ankò, m ap reponn ou touswit." : userLang === "en" ? "I had a small server issue 😔\n\nSend your message again, I'll answer right away." : userLang === "es" ? "Tuve un pequeño problema con el servidor 😔\n\nEnvía tu mensaje de nuevo, te respondo enseguida." : "J'ai eu un petit problème avec le serveur 😔\n\nRenvoie ton message, je te réponds tout de suite.";
       await sendMessageSafe(sock, replyJid, { text: failMsg });
