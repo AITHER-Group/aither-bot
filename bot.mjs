@@ -140,6 +140,421 @@ console.log("AITHER_URL:", AITHER_URL);
 console.log("BOT_SECRET len:", BOT_SECRET.length, "| tail:", JSON.stringify(BOT_SECRET.slice(-3)));
 console.log("VERCEL_BYPASS_SECRET présent:", !!VERCEL_BYPASS_SECRET);
 
+// ============================================================
+// === AJOUT 1/4 : UPSTASH (coordination anti-doublon avec Vercel) ===
+// ============================================================
+// ⚠️ Ajoute UPSTASH_REDIS_REST_URL et UPSTASH_REDIS_REST_TOKEN
+// sur Railway (mêmes valeurs que sur Vercel). Sinon, aucun doublon
+// ne sera détecté et Vercel pourrait ajouter aussi son vœu.
+async function upstashGet(key) {
+  const url = (process.env.UPSTASH_REDIS_REST_URL || "").trim();
+  const token = (process.env.UPSTASH_REDIS_REST_TOKEN || "").trim();
+  if (!url || !token) return null;
+  try {
+    const r = await fetch(url + "/get/" + key, { headers: { Authorization: "Bearer " + token } });
+    const d = await r.json().catch(() => null);
+    return d ? d.result : null;
+  } catch { return null; }
+}
+async function upstashSet(key, value) {
+  const url = (process.env.UPSTASH_REDIS_REST_URL || "").trim();
+  const token = (process.env.UPSTASH_REDIS_REST_TOKEN || "").trim();
+  if (!url || !token) return;
+  try {
+    await fetch(url + "/set/" + key, {
+      method: "POST",
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify({ value: String(value).slice(0, 8000) })
+    });
+  } catch {}
+}
+
+// ============================================================
+// === AJOUT 2/4 : TIMEZONE PAR UTILISATEUR (~200 pays) ===
+// ============================================================
+// Timezone neutre par défaut (UTC) si le pays du user n'est pas reconnu.
+const BOT_TZ = process.env.BOT_TIMEZONE || "UTC";
+
+// Mapping indicatif téléphonique → timezone IANA.
+// Couvre ~200 pays / territoires. Trié par longueur dans getUserTimezone()
+// pour que les codes à 3 chiffres matchent avant ceux à 1-2 chiffres.
+const COUNTRY_TZ = {
+  // === Amérique du Nord / Caraïbes ===
+  "1":   "America/New_York",          // USA / Canada / Caraïbes anglophones (approx.)
+  "509": "America/Port-au-Prince",    // Haïti
+  "590": "America/Guadeloupe",        // Guadeloupe / St-Barth / St-Martin
+  "596": "America/Martinique",        // Martinique
+  "594": "America/Cayenne",           // Guyane
+  "297": "America/Aruba",
+  "599": "America/Curacao",
+  "501": "America/Belize",
+  "502": "America/Guatemala",
+  "503": "America/El_Salvador",
+  "504": "America/Tegucigalpa",
+  "505": "America/Managua",
+  "506": "America/Costa_Rica",
+  "507": "America/Panama",
+  "508": "America/Miquelon",
+  "53":  "America/Havana",
+  "52":  "America/Mexico_City",
+  "51":  "America/Lima",
+  "54":  "America/Argentina/Buenos_Aires",
+  "55":  "America/Sao_Paulo",
+  "56":  "America/Santiago",
+  "57":  "America/Bogota",
+  "58":  "America/Caracas",
+  "591": "America/La_Paz",
+  "592": "America/Guyana",
+  "593": "America/Guayaquil",
+  "595": "America/Asuncion",
+  "597": "America/Paramaribo",
+  "598": "America/Montevideo",
+  "500": "Atlantic/Stanley",
+  // === Europe ===
+  "30":  "Europe/Athens",
+  "31":  "Europe/Amsterdam",
+  "32":  "Europe/Brussels",
+  "33":  "Europe/Paris",
+  "34":  "Europe/Madrid",
+  "36":  "Europe/Budapest",
+  "39":  "Europe/Rome",
+  "40":  "Europe/Bucharest",
+  "41":  "Europe/Zurich",
+  "43":  "Europe/Vienna",
+  "44":  "Europe/London",
+  "45":  "Europe/Copenhagen",
+  "46":  "Europe/Stockholm",
+  "47":  "Europe/Oslo",
+  "48":  "Europe/Warsaw",
+  "49":  "Europe/Berlin",
+  "350": "Europe/Gibraltar",
+  "351": "Europe/Lisbon",
+  "352": "Europe/Luxembourg",
+  "353": "Europe/Dublin",
+  "354": "Atlantic/Reykjavik",
+  "355": "Europe/Tirane",
+  "356": "Europe/Malta",
+  "357": "Asia/Nicosia",
+  "358": "Europe/Helsinki",
+  "359": "Europe/Sofia",
+  "370": "Europe/Vilnius",
+  "371": "Europe/Riga",
+  "372": "Europe/Tallinn",
+  "373": "Europe/Chisinau",
+  "374": "Asia/Yerevan",
+  "375": "Europe/Minsk",
+  "376": "Europe/Andorra",
+  "377": "Europe/Monaco",
+  "378": "Europe/San_Marino",
+  "380": "Europe/Kyiv",
+  "381": "Europe/Belgrade",
+  "382": "Europe/Podgorica",
+  "383": "Europe/Belgrade",           // Kosovo
+  "385": "Europe/Zagreb",
+  "386": "Europe/Ljubljana",
+  "387": "Europe/Sarajevo",
+  "389": "Europe/Skopje",
+  "420": "Europe/Prague",
+  "421": "Europe/Bratislava",
+  "423": "Europe/Vaduz",
+  "298": "Atlantic/Faroe",
+  "299": "America/Nuuk",
+  // === Afrique ===
+  "20":  "Africa/Cairo",
+  "27":  "Africa/Johannesburg",
+  "212": "Africa/Casablanca",
+  "213": "Africa/Algiers",
+  "216": "Africa/Tunis",
+  "218": "Africa/Tripoli",
+  "220": "Africa/Banjul",
+  "221": "Africa/Dakar",
+  "222": "Africa/Nouakchott",
+  "223": "Africa/Bamako",
+  "224": "Africa/Conakry",
+  "225": "Africa/Abidjan",
+  "226": "Africa/Ouagadougou",
+  "227": "Africa/Niamey",
+  "228": "Africa/Lome",
+  "229": "Africa/Porto-Novo",
+  "230": "Indian/Mauritius",
+  "231": "Africa/Monrovia",
+  "232": "Africa/Freetown",
+  "233": "Africa/Accra",
+  "234": "Africa/Lagos",
+  "235": "Africa/Ndjamena",
+  "236": "Africa/Bangui",
+  "237": "Africa/Douala",
+  "238": "Atlantic/Cape_Verde",
+  "239": "Africa/Sao_Tome",
+  "240": "Africa/Malabo",
+  "241": "Africa/Libreville",
+  "242": "Africa/Brazzaville",
+  "243": "Africa/Kinshasa",
+  "244": "Africa/Luanda",
+  "245": "Africa/Bissau",
+  "246": "Indian/Chagos",
+  "248": "Indian/Mahe",
+  "249": "Africa/Khartoum",
+  "250": "Africa/Kigali",
+  "251": "Africa/Addis_Ababa",
+  "252": "Africa/Mogadishu",
+  "253": "Africa/Djibouti",
+  "254": "Africa/Nairobi",
+  "255": "Africa/Dar_es_Salaam",
+  "256": "Africa/Kampala",
+  "257": "Africa/Bujumbura",
+  "258": "Africa/Maputo",
+  "260": "Africa/Lusaka",
+  "261": "Indian/Antananarivo",
+  "262": "Indian/Reunion",
+  "263": "Africa/Harare",
+  "264": "Africa/Windhoek",
+  "265": "Africa/Blantyre",
+  "266": "Africa/Maseru",
+  "267": "Africa/Gaborone",
+  "268": "Africa/Mbabane",
+  "269": "Indian/Comoro",
+  "290": "Atlantic/St_Helena",
+  "291": "Africa/Asmara",
+  // === Moyen-Orient ===
+  "90":  "Europe/Istanbul",
+  "961": "Asia/Beirut",
+  "962": "Asia/Amman",
+  "963": "Asia/Damascus",
+  "964": "Asia/Baghdad",
+  "965": "Asia/Kuwait",
+  "966": "Asia/Riyadh",
+  "967": "Asia/Aden",
+  "968": "Asia/Muscat",
+  "970": "Asia/Gaza",
+  "971": "Asia/Dubai",
+  "972": "Asia/Jerusalem",
+  "973": "Asia/Bahrain",
+  "974": "Asia/Qatar",
+  // === Asie ===
+  "7":   "Europe/Moscow",             // Russie (approx. — 11 fuseaux)
+  "60":  "Asia/Kuala_Lumpur",
+  "62":  "Asia/Jakarta",
+  "63":  "Asia/Manila",
+  "65":  "Asia/Singapore",
+  "66":  "Asia/Bangkok",
+  "81":  "Asia/Tokyo",
+  "82":  "Asia/Seoul",
+  "84":  "Asia/Ho_Chi_Minh",
+  "86":  "Asia/Shanghai",
+  "91":  "Asia/Kolkata",
+  "92":  "Asia/Karachi",
+  "93":  "Asia/Kabul",
+  "94":  "Asia/Colombo",
+  "95":  "Asia/Yangon",
+  "98":  "Asia/Tehran",
+  "850": "Asia/Pyongyang",
+  "852": "Asia/Hong_Kong",
+  "853": "Asia/Macau",
+  "855": "Asia/Phnom_Penh",
+  "856": "Asia/Vientiane",
+  "880": "Asia/Dhaka",
+  "886": "Asia/Taipei",
+  "960": "Indian/Maldives",
+  "975": "Asia/Thimphu",
+  "976": "Asia/Ulaanbaatar",
+  "977": "Asia/Kathmandu",
+  "992": "Asia/Dushanbe",
+  "993": "Asia/Ashgabat",
+  "994": "Asia/Baku",
+  "995": "Asia/Tbilisi",
+  "996": "Asia/Bishkek",
+  "998": "Asia/Tashkent",
+  "670": "Asia/Dili",
+  // === Océanie / Pacifique ===
+  "61":  "Australia/Sydney",
+  "64":  "Pacific/Auckland",
+  "672": "Pacific/Norfolk",
+  "673": "Asia/Brunei",
+  "674": "Pacific/Nauru",
+  "675": "Pacific/Port_Moresby",
+  "676": "Pacific/Tongatapu",
+  "677": "Pacific/Guadalcanal",
+  "678": "Pacific/Efate",
+  "679": "Pacific/Fiji",
+  "680": "Pacific/Palau",
+  "681": "Pacific/Wallis",
+  "682": "Pacific/Rarotonga",
+  "683": "Pacific/Niue",
+  "685": "Pacific/Apia",
+  "686": "Pacific/Tarawa",
+  "687": "Pacific/Noumea",
+  "688": "Pacific/Funafuti",
+  "689": "Pacific/Tahiti",
+  "690": "Pacific/Fakaofo",
+  "691": "Pacific/Pohnpei",
+  "692": "Pacific/Majuro",
+};
+
+function getUserTimezone(phone) {
+  if (!phone) return BOT_TZ;
+  const digits = String(phone).replace(/[^0-9]/g, "");
+  if (!digits) return BOT_TZ;
+  const codes = Object.keys(COUNTRY_TZ).sort((a, b) => b.length - a.length);
+  for (const code of codes) {
+    if (digits.startsWith(code)) return COUNTRY_TZ[code];
+  }
+  return BOT_TZ;
+}
+
+function getDateInfo(tz) {
+  const zone = tz || BOT_TZ;
+  const now = new Date();
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: zone,
+    year: "numeric", month: "2-digit", day: "2-digit",
+    weekday: "long", hour: "2-digit", minute: "2-digit", hour12: false,
+  });
+  const parts = {};
+  for (const p of fmt.formatToParts(now)) parts[p.type] = p.value;
+  const year = parseInt(parts.year), month = parseInt(parts.month), day = parseInt(parts.day);
+  const pad = (n) => n.toString().padStart(2, "0");
+  return {
+    year, month, day,
+    weekday: parts.weekday,
+    hour: parts.hour, minute: parts.minute,
+    iso: `${year}-${pad(month)}-${pad(day)}`,
+    mmdd: `${pad(month)}-${pad(day)}`,
+    dateKey: `${year}-${pad(month)}-${pad(day)}`,
+    timeStr: `${parts.hour}:${parts.minute}`,
+    tz: zone,
+  };
+}
+
+// ============================================================
+// === AJOUT 3/4 : FÊTES UNIVERSELLES + MESSAGES DE VŒUX ===
+// ============================================================
+// ⚠️ Fêtes UNIVERSELLES uniquement (mêmes que Vercel).
+// Pas de fête nationale, pas de fête régionale.
+const HOLIDAYS = {
+  "01-01": { key: "nouvel_an",       name: "Nouvel An",              emoji: "🎊" },
+  "02-14": { key: "saint_valentin",  name: "Saint-Valentin",         emoji: "💝" },
+  "10-31": { key: "halloween",       name: "Halloween",              emoji: "🎃" },
+  "12-24": { key: "reveillon_noel",  name: "Réveillon de Noël",      emoji: "🎄" },
+  "12-25": { key: "noel",            name: "Noël",                   emoji: "🎄" },
+  "12-31": { key: "reveillon",       name: "Réveillon / Saint-Sylvestre", emoji: "🎉" },
+};
+
+function getTodayHoliday(dateInfo) { return HOLIDAYS[dateInfo.mmdd] || null; }
+
+function getHolidayGreeting(holiday, langCode, year) {
+  if (!holiday) return "";
+  const y = year || new Date().getFullYear();
+  const greetings = {
+    nouvel_an: {
+      fr: `🎊 Bonne année ${y} ! Que cette nouvelle année t'apporte joie, santé et réussite ✨`,
+      en: `🎊 Happy New Year ${y}! May this new year bring you joy, health and success ✨`,
+      es: `🎊 ¡Feliz Año Nuevo ${y}! Que este nuevo año te traiga alegría, salud y éxito ✨`,
+      ht: `🎊 Bòn ane ${y}! Mwen swete w kè kontan, sante ak siksè ✨`,
+    },
+    noel: {
+      fr: `🎄 Joyeux Noël ! Que cette journée soit remplie de joie, d'amour et de cadeaux 🎁`,
+      en: `🎄 Merry Christmas! May this day be filled with joy, love and gifts 🎁`,
+      es: `🎄 ¡Feliz Navidad! Que este día esté lleno de alegría, amor y regalos 🎁`,
+      ht: `🎄 Jwaye Nwèl! Mwen swete w yon bèl jounen plen kè kontan ak lanmou 🎁`,
+    },
+    reveillon_noel: {
+      fr: `🎄 Bon réveillon de Noël ! Passe une merveilleuse soirée 🎁`,
+      en: `🎄 Happy Christmas Eve! Have a wonderful evening 🎁`,
+      es: `🎄 ¡Feliz Nochebuena! Que tengas una maravillosa noche 🎁`,
+      ht: `🎄 Bòn vèy Nwèl! Pase yon bèl aswè 🎁`,
+    },
+    reveillon: {
+      fr: `🎉 Bon réveillon du 31 ! Passe une belle soirée de fin d'année ✨`,
+      en: `🎉 Happy New Year's Eve! Have a great celebration ✨`,
+      es: `🎉 ¡Feliz Nochevieja! Que tengas una gran celebración ✨`,
+      ht: `🎉 Bòn vèy 31! Pase yon bèl aswè ✨`,
+    },
+    saint_valentin: {
+      fr: `💝 Joyeuse Saint-Valentin !`,
+      en: `💝 Happy Valentine's Day!`,
+      es: `💝 ¡Feliz San Valentín!`,
+      ht: `💝 Bòn Fèt Sen Valenten!`,
+    },
+    halloween: {
+      fr: `🎃 Joyeux Halloween !`,
+      en: `🎃 Happy Halloween!`,
+      es: `🎃 ¡Feliz Halloween!`,
+      ht: `🎃 Jwaye Halloween!`,
+    },
+  };
+  const g = greetings[holiday.key];
+  if (!g) return "";
+  return g[langCode] || g.fr;
+}
+
+// ============================================================
+// === AJOUT 4/4 : CRON VŒUX PROACTIFS (toutes les 60s) ===
+// ============================================================
+// Envoie à chaque user (dans SA timezone) entre 9h et 21h le jour
+// de la fête, UNE seule fois, avec coordination Upstash.
+const HOLIDAY_SEND_HOUR_START = 9;
+const HOLIDAY_SEND_HOUR_END = 21;
+
+let holidayCronInterval = null;
+let HOLIDAY_CRON_RUNNING = false;
+
+async function checkHolidaysForAllUsers(sock) {
+  if (HOLIDAY_CRON_RUNNING) return;
+  HOLIDAY_CRON_RUNNING = true;
+  try {
+    const waUsers = Object.keys(STATS.users?.whatsapp || {});
+    if (waUsers.length === 0) return;
+    for (const phone of waUsers) {
+      if (!/^\d{6,}$/.test(phone)) continue;
+      try {
+        const tz = getUserTimezone(phone);
+        const di = getDateInfo(tz);
+        const h = getTodayHoliday(di);
+        if (!h) continue;
+        const hour = parseInt(di.hour, 10);
+        if (hour < HOLIDAY_SEND_HOUR_START || hour > HOLIDAY_SEND_HOUR_END) continue;
+        const key = `aither:holiday:${phone}:${h.key}:${di.dateKey}`;
+        const already = await upstashGet(key);
+        if (already === "1") continue;
+        const jid = phone + "@s.whatsapp.net";
+        const mem = USER_MEMORY[jid] || {};
+        const lang = mem.lang || "fr";
+        const wish = getHolidayGreeting(h, lang, di.year);
+        if (!wish) continue;
+        console.log(`[HOLIDAY] Envoi proactif ${h.key} → ${phone.slice(-4)} (TZ: ${tz}, ${hour}h)`);
+        await sendMessageSafe(sock, jid, { text: wish });
+        await upstashSet(key, "1");
+        console.log(`[HOLIDAY] ✅ Envoyé et marqué → ${phone.slice(-4)}`);
+      } catch (e) {
+        console.log(`[HOLIDAY] Échec ${phone.slice(-4)}: ${e.message}`);
+      }
+    }
+  } catch (e) {
+    console.log("[HOLIDAY] Erreur cron:", e.message);
+  } finally {
+    HOLIDAY_CRON_RUNNING = false;
+  }
+}
+
+function startHolidayCron(sock) {
+  if (holidayCronInterval) return;
+  console.log("🎄 Cron vœux de fêtes démarré (check toutes les 60s)");
+  holidayCronInterval = setInterval(() => checkHolidaysForAllUsers(sock), 60000);
+}
+
+function stopHolidayCron() {
+  if (holidayCronInterval) {
+    clearInterval(holidayCronInterval);
+    holidayCronInterval = null;
+    console.log("🎄 Cron vœux de fêtes arrêté");
+  }
+}
+
+// ============================================================
+// === FIN AJOUTS ===
+// ============================================================
+
 let CODE_DEJA_DEMANDE = false;
 let CODE_ACTUEL = null;
 let RETRY_COUNT = 0;
@@ -551,10 +966,10 @@ const server = http.createServer((req, res) => {
     const pctApp = total ? Math.round(STATS.appToday / total * 100) : 0;
     const pctWa = total ? 100 - pctApp : 0;
     let userStats; try { userStats = computeUserStats(); } catch { userStats = { totalAppUsers: 0, totalWhatsAppUsers: 0, onlineAppUsers: 0, onlineWhatsAppUsers: 0, newAppToday: 0, newAppWeek: 0, newWhatsAppToday: 0, newWhatsAppWeek: 0 }; }
-    return res.end(JSON.stringify({ success: true, whatsappToday: STATS.whatsappToday, appToday: STATS.appToday, total, pctWa, pctApp, suspects: STATS.suspects, lastSuspect: STATS.lastSuspect, lastSuspectText: STATS.lastSuspectText, lastSuspectCategory: STATS.lastSuspectCategory, lastSuspectSeverity: STATS.lastSuspectSeverity, lastSuspectReason: STATS.lastSuspectReason, lastSuspectSource: STATS.lastSuspectSource, suspectLog: STATS.suspectLog.slice(0, 20), days: STATS.days, whatsappStatus: STATS.whatsappStatus, lastUpdate: STATS.lastUpdate, lastMessageAt: STATS.lastMessageAt, totalAppUsers: userStats.totalAppUsers, totalWhatsAppUsers: userStats.totalWhatsAppUsers, onlineAppUsers: userStats.onlineAppUsers, onlineWhatsAppUsers: userStats.onlineWhatsAppUsers, newAppToday: userStats.newAppToday, newAppWeek: userStats.newAppWeek, newWhatsAppToday: userStats.newWhatsAppToday, newWhatsAppWeek: userStats.newWhatsAppWeek, appOnline: true, whatsappOnline: STATS.whatsappStatus === "online", moderationEnabled: !!MODERATION_API_KEY, pendingCount: PENDING.length, memoryUsers: Object.keys(USER_MEMORY).length }));
+    return res.end(JSON.stringify({ success: true, whatsappToday: STATS.whatsappToday, appToday: STATS.appToday, total, pctWa, pctApp, suspects: STATS.suspects, lastSuspect: STATS.lastSuspect, lastSuspectText: STATS.lastSuspectText, lastSuspectCategory: STATS.lastSuspectCategory, lastSuspectSeverity: STATS.lastSuspectSeverity, lastSuspectReason: STATS.lastSuspectReason, lastSuspectSource: STATS.lastSuspectSource, suspectLog: STATS.suspectLog.slice(0, 20), days: STATS.days, whatsappStatus: STATS.whatsappStatus, lastUpdate: STATS.lastUpdate, lastMessageAt: STATS.lastMessageAt, totalAppUsers: userStats.totalAppUsers, totalWhatsAppUsers: userStats.totalWhatsAppUsers, onlineAppUsers: userStats.onlineAppUsers, onlineWhatsAppUsers: userStats.onlineWhatsAppUsers, newAppToday: userStats.newAppToday, newAppWeek: userStats.newAppWeek, newWhatsAppToday: userStats.newWhatsAppToday, newWhatsAppWeek: userStats.newWhatsAppWeek, appOnline: true, whatsappOnline: STATS.whatsappStatus === "online", moderationEnabled: !!MODERATION_API_KEY, pendingCount: PENDING.length, memoryUsers: Object.keys(USER_MEMORY).length, holidayCronActive: !!holidayCronInterval }));
   }
   if (req.url === "/" || req.url === "/health") {
-    return res.end(JSON.stringify({ success: true, status: "AITHER BOT EN LIGNE", whatsapp: STATS.whatsappStatus, moderation: MODERATION_API_KEY ? "ia_active" : "local_only", pending: PENDING.length }));
+    return res.end(JSON.stringify({ success: true, status: "AITHER BOT EN LIGNE", whatsapp: STATS.whatsappStatus, moderation: MODERATION_API_KEY ? "ia_active" : "local_only", pending: PENDING.length, holidayCron: !!holidayCronInterval }));
   }
   res.statusCode = 404; res.end(JSON.stringify({ success: false }));
 });
@@ -713,9 +1128,17 @@ async function start() {
   }
   sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
     if (qr && !sock.authState.creds.registered) askPairingCode();
-    if (connection === "open") { console.log("✅ Connecté à WhatsApp"); RETRY_COUNT = 0; STATS.whatsappStatus = "online"; saveStats(); setTimeout(() => announceOutageFixed(sock), 10000); }
+    if (connection === "open") {
+      console.log("✅ Connecté à WhatsApp");
+      RETRY_COUNT = 0; STATS.whatsappStatus = "online"; saveStats();
+      setTimeout(() => announceOutageFixed(sock), 10000);
+      // === AJOUT : Démarre le cron des vœux de fêtes ===
+      startHolidayCron(sock);
+    }
     if (connection === "close") {
       STATS.whatsappStatus = "offline"; saveStats();
+      // === AJOUT : Arrête le cron tant que la connexion est fermée ===
+      stopHolidayCron();
       const status = lastDisconnect?.error?.output?.statusCode; console.log("Connexion fermée, code:", status);
       if (status === DisconnectReason.loggedOut) { console.log("Déconnecté, j'efface auth..."); try { fs.rmSync(FINAL_AUTH_DIR, { recursive: true, force: true }); } catch {} CODE_DEJA_DEMANDE = false; CODE_ACTUEL = null; setTimeout(start, 5000); return; }
       if (!sock.authState.creds.registered) { RETRY_COUNT++; const delayMin = Math.min(10 * RETRY_COUNT, 60); console.log("Pas encore lié. Nouvelle tentative dans " + delayMin + " min."); CODE_DEJA_DEMANDE = false; setTimeout(start, delayMin * 60 * 1000); return; }
