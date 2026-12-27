@@ -42,6 +42,12 @@ function sendMessageSafe(sock, jid, content) {
   return p;
 }
 
+// ===== FORMATAGE WHATSAPP (liens Markdown -> texte propre) =====
+function formatWhatsAppLinks(text) {
+  if (!text) return text;
+  return String(text).replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1 : $2");
+}
+
 // ===== SIMILASYON AP EKRI - 3 TI PWEN YO (...) =====
 const typingIntervals = new Map();
 function startTyping(sock, jid, replyJid) {
@@ -143,9 +149,6 @@ console.log("VERCEL_BYPASS_SECRET présent:", !!VERCEL_BYPASS_SECRET);
 // ============================================================
 // === AJOUT 1/4 : UPSTASH (coordination anti-doublon avec Vercel) ===
 // ============================================================
-// ⚠️ Ajoute UPSTASH_REDIS_REST_URL et UPSTASH_REDIS_REST_TOKEN
-// sur Railway (mêmes valeurs que sur Vercel). Sinon, aucun doublon
-// ne sera détecté et Vercel pourrait ajouter aussi son vœu.
 async function upstashGet(key) {
   const url = (process.env.UPSTASH_REDIS_REST_URL || "").trim();
   const token = (process.env.UPSTASH_REDIS_REST_TOKEN || "").trim();
@@ -172,19 +175,15 @@ async function upstashSet(key, value) {
 // ============================================================
 // === AJOUT 2/4 : TIMEZONE PAR UTILISATEUR (~200 pays) ===
 // ============================================================
-// Timezone neutre par défaut (UTC) si le pays du user n'est pas reconnu.
 const BOT_TZ = process.env.BOT_TIMEZONE || "UTC";
 
-// Mapping indicatif téléphonique → timezone IANA.
-// Couvre ~200 pays / territoires. Trié par longueur dans getUserTimezone()
-// pour que les codes à 3 chiffres matchent avant ceux à 1-2 chiffres.
 const COUNTRY_TZ = {
   // === Amérique du Nord / Caraïbes ===
-  "1":   "America/New_York",          // USA / Canada / Caraïbes anglophones (approx.)
-  "509": "America/Port-au-Prince",    // Haïti
-  "590": "America/Guadeloupe",        // Guadeloupe / St-Barth / St-Martin
-  "596": "America/Martinique",        // Martinique
-  "594": "America/Cayenne",           // Guyane
+  "1":   "America/New_York",
+  "509": "America/Port-au-Prince",
+  "590": "America/Guadeloupe",
+  "596": "America/Martinique",
+  "594": "America/Cayenne",
   "297": "America/Aruba",
   "599": "America/Curacao",
   "501": "America/Belize",
@@ -249,7 +248,7 @@ const COUNTRY_TZ = {
   "380": "Europe/Kyiv",
   "381": "Europe/Belgrade",
   "382": "Europe/Podgorica",
-  "383": "Europe/Belgrade",           // Kosovo
+  "383": "Europe/Belgrade",
   "385": "Europe/Zagreb",
   "386": "Europe/Ljubljana",
   "387": "Europe/Sarajevo",
@@ -332,7 +331,7 @@ const COUNTRY_TZ = {
   "973": "Asia/Bahrain",
   "974": "Asia/Qatar",
   // === Asie ===
-  "7":   "Europe/Moscow",             // Russie (approx. — 11 fuseaux)
+  "7":   "Europe/Moscow",
   "60":  "Asia/Kuala_Lumpur",
   "62":  "Asia/Jakarta",
   "63":  "Asia/Manila",
@@ -429,8 +428,6 @@ function getDateInfo(tz) {
 // ============================================================
 // === AJOUT 3/4 : FÊTES UNIVERSELLES + MESSAGES DE VŒUX ===
 // ============================================================
-// ⚠️ Fêtes UNIVERSELLES uniquement (mêmes que Vercel).
-// Pas de fête nationale, pas de fête régionale.
 const HOLIDAYS = {
   "01-01": { key: "nouvel_an",       name: "Nouvel An",              emoji: "🎊" },
   "02-14": { key: "saint_valentin",  name: "Saint-Valentin",         emoji: "💝" },
@@ -491,13 +488,6 @@ function getHolidayGreeting(holiday, langCode, year) {
 // ============================================================
 // === AJOUT 4/4 : CRON VŒUX PROACTIFS (toutes les 60s) ===
 // ============================================================
-// Option A+B : tentative à minuit pile (00h00), puis rattrapage
-// automatique jusqu'à 08h59 si le bot était down ou si l'envoi a
-// échoué à minuit. Le cron tente toutes les 60s → l'envoi part à
-// 00h00 si possible, sinon dès que le bot revient dans la fenêtre.
-//
-// Après 08h59 : plus d'envoi proactif → l'user recevra le vœu
-// quand il écrira (via Vercel, toujours actif).
 const HOLIDAY_SEND_HOUR_START = 0;   // 00h00 (minuit)
 const HOLIDAY_SEND_HOUR_END = 8;     // 08h59 max (fallback matin)
 
@@ -527,7 +517,6 @@ async function checkHolidaysForAllUsers(sock) {
         const lang = mem.lang || "fr";
         const wish = getHolidayGreeting(h, lang, di.year);
         if (!wish) continue;
-        // Log pour distinguer minuit strict vs fallback
         const isMinuit = hour === 0;
         console.log(`[HOLIDAY] ${isMinuit ? "🎯 Minuit" : "🔄 Fallback"} → ${h.key} pour ${phone.slice(-4)} (TZ: ${tz}, ${di.timeStr})`);
         await sendMessageSafe(sock, jid, { text: wish });
@@ -547,7 +536,6 @@ async function checkHolidaysForAllUsers(sock) {
 function startHolidayCron(sock) {
   if (holidayCronInterval) return;
   console.log("🎄 Cron vœux de fêtes démarré (A+B : minuit prioritaire + fallback jusqu'à 08h59, check toutes les 60s)");
-  // Premier tick immédiat pour rattraper si on vient de reconnecter à minuit
   checkHolidaysForAllUsers(sock);
   holidayCronInterval = setInterval(() => checkHolidaysForAllUsers(sock), 60000);
 }
@@ -944,7 +932,8 @@ const server = http.createServer((req, res) => {
         console.log("📱 Message App de", appUserId, ":", text.slice(0, 80));
         const memApp = updateUserMemory("app-" + appUserId, text);
         const memCtxApp = getMemoryContext("app-" + appUserId);
-        const [modResult, chatResult] = await Promise.allSettled([detectSuspectAI(text), askAither("app-" + appUserId, text, null, null, memCtxApp)]);
+        // === MODIF : on précise source="app" et phone="unknown" pour ne pas perturber l'App ===
+        const [modResult, chatResult] = await Promise.allSettled([detectSuspectAI(text), askAither("app-" + appUserId, text, null, null, memCtxApp, "unknown", "app")]);
         const mod = modResult.status === "fulfilled" ? modResult.value : { suspect: detectSuspectLocal(text), category: "fallback", severity: 0, reason: "", confidence: null };
         const aitherReply = chatResult.status === "fulfilled" ? chatResult.value.reply : null;
         const aitherSuspect = chatResult.status === "fulfilled" && chatResult.value.suspect;
@@ -964,7 +953,11 @@ const server = http.createServer((req, res) => {
         trackUser('whatsapp', waUserId);
         const mod = await detectSuspectAI(text);
         let isSuspect = mod.suspect;
-        try { const result = await askAither("wa-manual-" + waUserId, text, null, null, getMemoryContext("wa-manual-" + waUserId)); if (result.suspect) isSuspect = true; } catch {}
+        try {
+          const waPhone = waUserId.replace(/\D/g, "") || "unknown";
+          const result = await askAither("wa-manual-" + waUserId, text, null, null, getMemoryContext("wa-manual-" + waUserId), waPhone, "whatsapp");
+          if (result.suspect) isSuspect = true;
+        } catch {}
         addStat('whatsapp', isSuspect, text, mod);
         return res.end(JSON.stringify({ success: true, suspect: isSuspect, category: mod.category, severity: mod.severity }));
       } catch (e) { return res.end(JSON.stringify({ success: false, error: e.message })); }
@@ -1011,24 +1004,28 @@ function getFileTooLargeMessage(lang) {
 }
 
 // ===== FIX AUTH + LOG BODY 401 + BYPASS VERCEL =====
-async function askAither(jid, text, mediaBuffer = null, mediaType = null, memoryContext = "") {
+// === MODIF : ajout phoneOverride + source pour envoyer le vrai numéro WhatsApp à Vercel ===
+async function askAither(jid, text, mediaBuffer = null, mediaType = null, memoryContext = "", phoneOverride = null, source = "whatsapp") {
   const prevHistory = histories.get(jid) || [];
   const isFirstMessage = prevHistory.length === 0 && !mediaType;
   const historyOnly = prevHistory.slice(-8);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 60000);
   try {
+    const phoneForBody = phoneOverride || (jid.includes('@') ? jid.split('@')[0] : "unknown");
     let body = {
       userMessage: text,
       history: historyOnly,
       memory: memoryContext || "",
-      isFirstMessage
+      isFirstMessage,
+      phone: phoneForBody,   // 👈 AJOUT : vrai numéro pour timezone + fêtes
+      source: source         // 👈 AJOUT : "whatsapp" ou "app"
     };
     if (mediaBuffer) {
       body.mediaBase64 = mediaBuffer.toString("base64");
       body.mediaType = mediaType;
       body.mediaMime = mediaType === "audio" ? "audio/ogg;codecs=opus" : mediaType === "image" ? "image/jpeg" : mediaType === "video" ? "video/mp4" : "application/pdf";
-      console.log("[RAILWAY] Envoi à Vercel:", mediaType, "Buffer:", mediaBuffer.length, "base64 len:", body.mediaBase64.length, "| userMessage len:", text.length, "| history:", historyOnly.length, "| memory len:", (memoryContext || "").length, "| 1er message:", isFirstMessage);
+      console.log("[RAILWAY] Envoi à Vercel:", mediaType, "Buffer:", mediaBuffer.length, "base64 len:", body.mediaBase64.length, "| userMessage len:", text.length, "| history:", historyOnly.length, "| memory len:", (memoryContext || "").length, "| 1er message:", isFirstMessage, "| phone:", phoneForBody);
     } else if (mediaType) {
       console.log("[RAILWAY] ⚠️ mediaBuffer NULL pour", mediaType, "- téléchargement Baileys échoué, on envoie sans média");
     }
@@ -1091,9 +1088,10 @@ async function processPending(sock) {
       try {
         const stopTypingPending = startTyping(sock, item.jid, item.jid);
         const returnPrompt = `[CONTEXTE SYSTÈME - NE PAS RÉCITER] Tu as été indisponible pendant une petite panne au niveau de nos serveurs. L'utilisateur t'avait envoyé ce message pendant la panne et tu n'as pas pu lui répondre : "${item.text}". Maintenant tu es de retour et tout est fixé. Commence par t'excuser brièvement avec TES PROPRES MOTS, dans LA LANGUE DE SON MESSAGE, en expliquant qu'il y a eu une petite panne au niveau de nos serveurs et que tout est fixé maintenant. Puis réponds normalement à son message, comme si tu n'avais pas été en panne. Ne dis pas que c'est un message automatique.`;
-        const result = await askAither(item.jid, returnPrompt, null, null, getMemoryContext(item.jid));
+        const phonePending = item.jid.includes('@') ? item.jid.split('@')[0] : "unknown";
+        const result = await askAither(item.jid, returnPrompt, null, null, getMemoryContext(item.jid), phonePending, "whatsapp");
         await stopTypingPending();
-        await sendMessageSafe(sock, item.jid, { text: result.reply });
+        await sendMessageSafe(sock, item.jid, { text: formatWhatsAppLinks(result.reply) });
         PENDING_SENT_TIMES.push(Date.now());
         savePendingSent();
         if (result.imageUrl) {
@@ -1153,12 +1151,10 @@ async function start() {
       console.log("✅ Connecté à WhatsApp");
       RETRY_COUNT = 0; STATS.whatsappStatus = "online"; saveStats();
       setTimeout(() => announceOutageFixed(sock), 10000);
-      // === AJOUT : Démarre le cron des vœux de fêtes ===
       startHolidayCron(sock);
     }
     if (connection === "close") {
       STATS.whatsappStatus = "offline"; saveStats();
-      // === AJOUT : Arrête le cron tant que la connexion est fermée ===
       stopHolidayCron();
       const status = lastDisconnect?.error?.output?.statusCode; console.log("Connexion fermée, code:", status);
       if (status === DisconnectReason.loggedOut) { console.log("Déconnecté, j'efface auth..."); try { fs.rmSync(FINAL_AUTH_DIR, { recursive: true, force: true }); } catch {} CODE_DEJA_DEMANDE = false; CODE_ACTUEL = null; setTimeout(start, 5000); return; }
@@ -1204,7 +1200,8 @@ async function processSingleMessage(sock, msg) {
     const jid = msg.key.remoteJid;
     const altJid = msg.key.remoteJidAlt || msg.key.participantAlt;
     const replyJid = jid.endsWith("@lid") && altJid && altJid.endsWith("@s.whatsapp.net") ? altJid : jid;
-    const phone = jid.split('@')[0];
+    // === MODIF : numéro réel (évite les LID sans indicatif pays) ===
+    const phone = replyJid.split('@')[0];
     trackUser('whatsapp', phone);
     const m = unwrapMessage(msg);
     if (!m) { await stopTyping(); return; }
@@ -1314,17 +1311,17 @@ async function processSingleMessage(sock, msg) {
       console.log("[WA] Message trop long (" + text.length + "), tronqué à " + MAX_WA_TEXT);
       text = text.slice(0, MAX_WA_TEXT) + "\n\n[Message tronqué : seuls les " + MAX_WA_TEXT + " premiers caractères ont été reçus.]";
     }
-    console.log("[WA] Message reçu de", jid, "| alt:", msg.key.remoteJidAlt || msg.key.participantAlt || "-", "| len:", text.length, "| media:", mediaType, "| memwa:", mem.name || "pa gen non", "| lang:", userLang);
+    console.log("[WA] Message reçu de", jid, "| phone:", phone, "| alt:", msg.key.remoteJidAlt || msg.key.participantAlt || "-", "| len:", text.length, "| media:", mediaType, "| memwa:", mem.name || "pa gen non", "| lang:", userLang);
     const [modResult, chatResult] = await Promise.allSettled([
       detectSuspectAI(isAudioPlaceholder ? "vocal" : text.trim()),
-      askAither(jid, text.trim(), mediaBuffer, mediaType, memoryContext)
+      // === MODIF : on envoie le vrai numéro (phone) + source whatsapp ===
+      askAither(jid, text.trim(), mediaBuffer, mediaType, memoryContext, phone, "whatsapp")
     ]);
     const mod = modResult.status === "fulfilled" ? modResult.value : { suspect: detectSuspectLocal(text.trim()), category: "fallback", severity: 0, reason: "", confidence: null };
     if (chatResult.status === "rejected") {
       console.log("⚠️ askAither échoué:", chatResult.reason?.message);
       await stopTyping();
       const errorMessage = chatResult.reason?.message || "";
-      // Fichier trop lourd : pas de mise en attente, le renvoyer échouerait encore
       if (mediaType && (errorMessage === "FILE_TOO_LARGE" || errorMessage.startsWith("AITHER_413"))) {
         await sendMessageSafe(sock, replyJid, { text: getFileTooLargeMessage(userLang) });
         addStat('whatsapp', mod.suspect || false, text.trim(), mod);
@@ -1362,7 +1359,9 @@ async function processSingleMessage(sock, msg) {
     const finalSuspect = mod.suspect || aitherSuspect;
     addStat('whatsapp', finalSuspect, vocalTranscription || text.trim(), mod);
     try {
-      const finalText = welcomeMsg ? welcomeMsg + "\n\n" + reply : reply;
+      // === MODIF : format WhatsApp (liens propres) sans casser l'App ===
+      const rawFinalText = welcomeMsg ? welcomeMsg + "\n\n" + reply : reply;
+      const finalText = formatWhatsAppLinks(rawFinalText);
       await stopTyping();
       const sent = await sendMessageSafe(sock, replyJid, { text: finalText });
       console.log("[WA] sendMessage OK vers", replyJid, "id:", sent?.key?.id, "status:", sent?.status);
