@@ -47,6 +47,33 @@ function formatWhatsAppLinks(text) {
   if (!text) return text;
   return String(text).replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1 : $2");
 }
+// ===== RÉACTIONS EMOJI =====
+function choisirReaction(m) {
+  if (!m || m.reactionMessage || m.protocolMessage) return null;
+  if (m.audioMessage) return "🎧";
+  if (m.imageMessage || m.videoMessage) return "👀";
+  const texte = (m.conversation || m.extendedTextMessage?.text || "").toLowerCase().trim();
+  if (!texte) return null;
+  if (["1", "2", "3", "oui", "ok", "wi", "dako"].includes(texte)) return "👀";
+  if (/merci|mèsi|mesi|gracias|thank/.test(texte)) return "❤️";
+  if (/bravo|super|génial|genial|wow|🔥/.test(texte)) return "🔥";
+  if (/bonjour|salut|bonsoir|sak pase|hola|hello/.test(texte)) return "👋";
+  if (texte.endsWith("?")) return "🤔";
+  return null;
+}
+
+async function reagir(sock, msg) {
+  try {
+    const emoji = choisirReaction(unwrapMessage(msg));
+    if (!emoji) return;
+    await sock.sendMessage(msg.key.remoteJid, {
+      react: { text: emoji, key: msg.key }
+    });
+    console.log("[REACTION]", emoji, "->", msg.key.remoteJid);
+  } catch (e) {
+    console.log("[REACTION] fail:", e.message);
+  }
+}
 
 // ===== SIMILASYON AP EKRI - 3 TI PWEN YO (...) =====
 const typingIntervals = new Map();
@@ -1170,6 +1197,7 @@ async function start() {
       if (!jid || jid.endsWith("@g.us") || jid.endsWith("@broadcast") || jid.endsWith("@newsletter")) continue;
       const altJidUpsert = msg.key.remoteJidAlt || msg.key.participantAlt;
       const replyJidUpsert = jid.endsWith("@lid") && altJidUpsert && altJidUpsert.endsWith("@s.whatsapp.net") ? altJidUpsert : jid;
+      reagir(sock, msg);
       startTyping(sock, jid, replyJidUpsert);
       if (!userBuffers.has(jid)) userBuffers.set(jid, []);
       userBuffers.get(jid).push(msg);
