@@ -47,33 +47,6 @@ function formatWhatsAppLinks(text) {
   if (!text) return text;
   return String(text).replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1 : $2");
 }
-// ===== RÉACTIONS EMOJI =====
-function choisirReaction(m) {
-  if (!m || m.reactionMessage || m.protocolMessage) return null;
-  if (m.audioMessage) return "🎧";
-  if (m.imageMessage || m.videoMessage) return "👀";
-  const texte = (m.conversation || m.extendedTextMessage?.text || "").toLowerCase().trim();
-  if (!texte) return null;
-  if (["1", "2", "3", "oui", "ok", "wi", "dako"].includes(texte)) return "👀";
-  if (/merci|mèsi|mesi|gracias|thank/.test(texte)) return "❤️";
-  if (/bravo|super|génial|genial|wow|🔥/.test(texte)) return "🔥";
-  if (/bonjour|salut|bonsoir|sak pase|hola|hello/.test(texte)) return "👋";
-  if (texte.endsWith("?")) return "🤔";
-  return null;
-}
-
-async function reagir(sock, msg) {
-  try {
-    const emoji = choisirReaction(unwrapMessage(msg));
-    if (!emoji) return;
-    await sock.sendMessage(msg.key.remoteJid, {
-      react: { text: emoji, key: msg.key }
-    });
-    console.log("[REACTION]", emoji, "->", msg.key.remoteJid);
-  } catch (e) {
-    console.log("[REACTION] fail:", e.message);
-  }
-}
 
 // ===== SIMILASYON AP EKRI - 3 TI PWEN YO (...) =====
 const typingIntervals = new Map();
@@ -177,26 +150,29 @@ console.log("VERCEL_BYPASS_SECRET présent:", !!VERCEL_BYPASS_SECRET);
 // === AJOUT 1/4 : UPSTASH (coordination anti-doublon avec Vercel) ===
 // ============================================================
 async function upstashGet(key) {
-  const url = (process.env.UPSTASH_REDIS_REST_URL || "").trim();
+  const url = (process.env.UPSTASH_REDIS_REST_URL || "").trim().replace(/\/$/, "");
   const token = (process.env.UPSTASH_REDIS_REST_TOKEN || "").trim();
   if (!url || !token) return null;
   try {
-    const r = await fetch(url + "/get/" + key, { headers: { Authorization: "Bearer " + token } });
+    const r = await fetch(url + "/get/" + encodeURIComponent(key), {
+      headers: { Authorization: "Bearer " + token }
+    });
     const d = await r.json().catch(() => null);
     return d ? d.result : null;
   } catch { return null; }
 }
+
 async function upstashSet(key, value) {
-  const url = (process.env.UPSTASH_REDIS_REST_URL || "").trim();
+  const url = (process.env.UPSTASH_REDIS_REST_URL || "").trim().replace(/\/$/, "");
   const token = (process.env.UPSTASH_REDIS_REST_TOKEN || "").trim();
-  if (!url || !token) return;
+  if (!url || !token) return false;
   try {
-    await fetch(url + "/set/" + key, {
-      method: "POST",
-      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
-      body: JSON.stringify({ value: String(value).slice(0, 8000) })
-    });
-  } catch {}
+    const r = await fetch(
+      url + "/set/" + encodeURIComponent(key) + "/" + encodeURIComponent(String(value)),
+      { method: "POST", headers: { Authorization: "Bearer " + token } }
+    );
+    return r.ok;
+  } catch { return false; }
 }
 
 // ============================================================
@@ -513,10 +489,36 @@ function getHolidayGreeting(holiday, langCode, year) {
 }
 
 // ============================================================
-// === AJOUT 4/4 : CRON VŒUX PROACTIFS (toutes les 60s) ===
+// === AJOUT 4/4 : CRON VŒUX PROACTIFS + ANTI-DOUBLON 3 COUCHES ===
 // ============================================================
 const HOLIDAY_SEND_HOUR_START = 0;   // 00h00 (minuit)
 const HOLIDAY_SEND_HOUR_END = 8;     // 08h59 max (fallback matin)
+
+// 🛡️ Couche 1 : fichier local persistant (/data/fetes-sent.json)
+const HOLIDAY_SENT_FILE = USE_DATA_DIR === "." ? "fetes-sent.json" : path.join(DATA_DIR, "fetes-sent.json");
+let HOLIDAY_SENT_LOCAL = {};
+let HOLIDAY_SENT_MEM = {}; // 🧠 Couche 2 : mémoire RAM anti-double dans le même tick
+
+function loadHolidaySent() {
+  try {
+    if (fs.existsSync(HOLIDAY_SENT_FILE)) {
+      const data = JSON.parse(fs.readFileSync(HOLIDAY_SENT_FILE, "utf8"));
+      if (data && typeof data === "object") HOLIDAY_SENT_LOCAL = data;
+    }
+  } catch (e) {
+    console.log("[HOLIDAY] load local fail:", e.message);
+  }
+  console.log("🎄 Fetes-sent restaurés:", Object.keys(HOLIDAY_SENT_LOCAL).length);
+}
+function saveHolidaySent() {
+  try {
+    fs.mkdirSync(path.dirname(HOLIDAY_SENT_FILE), { recursive: true });
+    fs.writeFileSync(HOLIDAY_SENT_FILE, JSON.stringify(HOLIDAY_SENT_LOCAL));
+  } catch (e) {
+    console.log("[HOLIDAY] save local fail:", e.message);
+  }
+}
+loadHolidaySent();
 
 let holidayCronInterval = null;
 let HOLIDAY_CRON_RUNNING = false;
@@ -527,30 +529,62 @@ async function checkHolidaysForAllUsers(sock) {
   try {
     const waUsers = Object.keys(STATS.users?.whatsapp || {});
     if (waUsers.length === 0) return;
+
     for (const phone of waUsers) {
       if (!/^\d{6,}$/.test(phone)) continue;
+
       try {
         const tz = getUserTimezone(phone);
         const di = getDateInfo(tz);
         const h = getTodayHoliday(di);
         if (!h) continue;
+
         const hour = parseInt(di.hour, 10);
         if (hour < HOLIDAY_SEND_HOUR_START || hour > HOLIDAY_SEND_HOUR_END) continue;
-        const key = `aither:holiday:${phone}:${h.key}:${di.dateKey}`;
-        const already = await upstashGet(key);
-        if (already === "1") continue;
+
+        const localKey = `${phone}:${h.key}:${di.dateKey}`;
+        const redisKey = `aither:holiday:${phone}:${h.key}:${di.dateKey}`;
+
+        // 1) Déjà marqué en RAM ? STOP
+        if (HOLIDAY_SENT_MEM[localKey]) continue;
+
+        // 2) Déjà envoyé localement (/data) ? STOP
+        if (HOLIDAY_SENT_LOCAL[localKey]) continue;
+
+        // 3) Déjà envoyé dans Upstash ? STOP + synchronise local
+        const alreadyRedis = await upstashGet(redisKey);
+        if (alreadyRedis === "1") {
+          HOLIDAY_SENT_LOCAL[localKey] = true;
+          saveHolidaySent();
+          continue;
+        }
+
         const jid = phone + "@s.whatsapp.net";
         const mem = USER_MEMORY[jid] || {};
         const lang = mem.lang || "fr";
         const wish = getHolidayGreeting(h, lang, di.year);
         if (!wish) continue;
+
+        // 🔒 Verrou RAM AVANT envoi (empêche tout double envoi pendant await)
+        HOLIDAY_SENT_MEM[localKey] = true;
+
         const isMinuit = hour === 0;
         console.log(`[HOLIDAY] ${isMinuit ? "🎯 Minuit" : "🔄 Fallback"} → ${h.key} pour ${phone.slice(-4)} (TZ: ${tz}, ${di.timeStr})`);
-        await sendMessageSafe(sock, jid, { text: wish });
-        await upstashSet(key, "1");
-        console.log(`[HOLIDAY] ✅ Envoyé et marqué → ${phone.slice(-4)}`);
+
+        try {
+          await sendMessageSafe(sock, jid, { text: wish });
+          // ✅ Succès → on grave localement + Upstash
+          HOLIDAY_SENT_LOCAL[localKey] = true;
+          saveHolidaySent();
+          await upstashSet(redisKey, "1");
+          console.log(`[HOLIDAY] ✅ Envoyé et marqué → ${phone.slice(-4)}`);
+        } catch (sendErr) {
+          // ❌ Échec d'envoi → on libère le verrou pour retry au prochain tick
+          delete HOLIDAY_SENT_MEM[localKey];
+          console.log(`[HOLIDAY] Échec envoi ${phone.slice(-4)}: ${sendErr.message}`);
+        }
       } catch (e) {
-        console.log(`[HOLIDAY] Échec ${phone.slice(-4)}: ${e.message} (retry au prochain tick si dans la fenêtre)`);
+        console.log(`[HOLIDAY] Erreur ${phone.slice(-4)}: ${e.message}`);
       }
     }
   } catch (e) {
@@ -959,7 +993,6 @@ const server = http.createServer((req, res) => {
         console.log("📱 Message App de", appUserId, ":", text.slice(0, 80));
         const memApp = updateUserMemory("app-" + appUserId, text);
         const memCtxApp = getMemoryContext("app-" + appUserId);
-        // === MODIF : on précise source="app" et phone="unknown" pour ne pas perturber l'App ===
         const [modResult, chatResult] = await Promise.allSettled([detectSuspectAI(text), askAither("app-" + appUserId, text, null, null, memCtxApp, "unknown", "app")]);
         const mod = modResult.status === "fulfilled" ? modResult.value : { suspect: detectSuspectLocal(text), category: "fallback", severity: 0, reason: "", confidence: null };
         const aitherReply = chatResult.status === "fulfilled" ? chatResult.value.reply : null;
@@ -1031,7 +1064,6 @@ function getFileTooLargeMessage(lang) {
 }
 
 // ===== FIX AUTH + LOG BODY 401 + BYPASS VERCEL =====
-// === MODIF : ajout phoneOverride + source pour envoyer le vrai numéro WhatsApp à Vercel ===
 async function askAither(jid, text, mediaBuffer = null, mediaType = null, memoryContext = "", phoneOverride = null, source = "whatsapp") {
   const prevHistory = histories.get(jid) || [];
   const isFirstMessage = prevHistory.length === 0 && !mediaType;
@@ -1045,8 +1077,8 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null, memory
       history: historyOnly,
       memory: memoryContext || "",
       isFirstMessage,
-      phone: phoneForBody,   // 👈 AJOUT : vrai numéro pour timezone + fêtes
-      source: source         // 👈 AJOUT : "whatsapp" ou "app"
+      phone: phoneForBody,
+      source: source
     };
     if (mediaBuffer) {
       body.mediaBase64 = mediaBuffer.toString("base64");
@@ -1197,7 +1229,6 @@ async function start() {
       if (!jid || jid.endsWith("@g.us") || jid.endsWith("@broadcast") || jid.endsWith("@newsletter")) continue;
       const altJidUpsert = msg.key.remoteJidAlt || msg.key.participantAlt;
       const replyJidUpsert = jid.endsWith("@lid") && altJidUpsert && altJidUpsert.endsWith("@s.whatsapp.net") ? altJidUpsert : jid;
-      reagir(sock, msg);
       startTyping(sock, jid, replyJidUpsert);
       if (!userBuffers.has(jid)) userBuffers.set(jid, []);
       userBuffers.get(jid).push(msg);
@@ -1228,7 +1259,6 @@ async function processSingleMessage(sock, msg) {
     const jid = msg.key.remoteJid;
     const altJid = msg.key.remoteJidAlt || msg.key.participantAlt;
     const replyJid = jid.endsWith("@lid") && altJid && altJid.endsWith("@s.whatsapp.net") ? altJid : jid;
-    // === MODIF : numéro réel (évite les LID sans indicatif pays) ===
     const phone = replyJid.split('@')[0];
     trackUser('whatsapp', phone);
     const m = unwrapMessage(msg);
@@ -1342,7 +1372,6 @@ async function processSingleMessage(sock, msg) {
     console.log("[WA] Message reçu de", jid, "| phone:", phone, "| alt:", msg.key.remoteJidAlt || msg.key.participantAlt || "-", "| len:", text.length, "| media:", mediaType, "| memwa:", mem.name || "pa gen non", "| lang:", userLang);
     const [modResult, chatResult] = await Promise.allSettled([
       detectSuspectAI(isAudioPlaceholder ? "vocal" : text.trim()),
-      // === MODIF : on envoie le vrai numéro (phone) + source whatsapp ===
       askAither(jid, text.trim(), mediaBuffer, mediaType, memoryContext, phone, "whatsapp")
     ]);
     const mod = modResult.status === "fulfilled" ? modResult.value : { suspect: detectSuspectLocal(text.trim()), category: "fallback", severity: 0, reason: "", confidence: null };
@@ -1387,7 +1416,6 @@ async function processSingleMessage(sock, msg) {
     const finalSuspect = mod.suspect || aitherSuspect;
     addStat('whatsapp', finalSuspect, vocalTranscription || text.trim(), mod);
     try {
-      // === MODIF : format WhatsApp (liens propres) sans casser l'App ===
       const rawFinalText = welcomeMsg ? welcomeMsg + "\n\n" + reply : reply;
       const finalText = formatWhatsAppLinks(rawFinalText);
       await stopTyping();
