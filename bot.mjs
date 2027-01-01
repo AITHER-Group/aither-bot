@@ -181,7 +181,6 @@ async function upstashSet(key, value) {
 const BOT_TZ = process.env.BOT_TIMEZONE || "UTC";
 
 const COUNTRY_TZ = {
-  // === Amérique du Nord / Caraïbes ===
   "1":   "America/New_York",
   "509": "America/Port-au-Prince",
   "590": "America/Guadeloupe",
@@ -212,7 +211,6 @@ const COUNTRY_TZ = {
   "597": "America/Paramaribo",
   "598": "America/Montevideo",
   "500": "Atlantic/Stanley",
-  // === Europe ===
   "30":  "Europe/Athens",
   "31":  "Europe/Amsterdam",
   "32":  "Europe/Brussels",
@@ -261,7 +259,6 @@ const COUNTRY_TZ = {
   "423": "Europe/Vaduz",
   "298": "Atlantic/Faroe",
   "299": "America/Nuuk",
-  // === Afrique ===
   "20":  "Africa/Cairo",
   "27":  "Africa/Johannesburg",
   "212": "Africa/Casablanca",
@@ -318,7 +315,6 @@ const COUNTRY_TZ = {
   "269": "Indian/Comoro",
   "290": "Atlantic/St_Helena",
   "291": "Africa/Asmara",
-  // === Moyen-Orient ===
   "90":  "Europe/Istanbul",
   "961": "Asia/Beirut",
   "962": "Asia/Amman",
@@ -333,7 +329,6 @@ const COUNTRY_TZ = {
   "972": "Asia/Jerusalem",
   "973": "Asia/Bahrain",
   "974": "Asia/Qatar",
-  // === Asie ===
   "7":   "Europe/Moscow",
   "60":  "Asia/Kuala_Lumpur",
   "62":  "Asia/Jakarta",
@@ -368,7 +363,6 @@ const COUNTRY_TZ = {
   "996": "Asia/Bishkek",
   "998": "Asia/Tashkent",
   "670": "Asia/Dili",
-  // === Océanie / Pacifique ===
   "61":  "Australia/Sydney",
   "64":  "Pacific/Auckland",
   "672": "Pacific/Norfolk",
@@ -491,13 +485,14 @@ function getHolidayGreeting(holiday, langCode, year) {
 // ============================================================
 // === AJOUT 4/4 : CRON VŒUX PROACTIFS + ANTI-DOUBLON 3 COUCHES ===
 // ============================================================
-const HOLIDAY_SEND_HOUR_START = 0;   // 00h00 (minuit)
+// ⏰ Envoi à 01h00 pile (minuit + 1h), fallback jusqu'à 08h59
+const HOLIDAY_SEND_HOUR_START = 1;   // 01h00
 const HOLIDAY_SEND_HOUR_END = 8;     // 08h59 max (fallback matin)
 
 // 🛡️ Couche 1 : fichier local persistant (/data/fetes-sent.json)
 const HOLIDAY_SENT_FILE = USE_DATA_DIR === "." ? "fetes-sent.json" : path.join(DATA_DIR, "fetes-sent.json");
 let HOLIDAY_SENT_LOCAL = {};
-let HOLIDAY_SENT_MEM = {}; // 🧠 Couche 2 : mémoire RAM anti-double dans le même tick
+let HOLIDAY_SENT_MEM = {}; // 🧠 Couche 2 : mémoire RAM anti-double
 
 function loadHolidaySent() {
   try {
@@ -520,6 +515,26 @@ function saveHolidaySent() {
 }
 loadHolidaySent();
 
+// 🔎 Récupère tous les numéros connus (STATS + USER_MEMORY), dédupliqués
+function getAllKnownPhones() {
+  const set = new Set();
+  const addNum = (raw) => {
+    if (!raw) return;
+    let s = String(raw).trim();
+    if (s.startsWith("app-")) return;
+    s = s.split("@")[0];
+    s = s.replace(/[^0-9]/g, "");
+    if (s.length >= 8 && s.length <= 15) set.add(s);
+  };
+  if (typeof STATS !== "undefined" && STATS.users && STATS.users.whatsapp) {
+    Object.keys(STATS.users.whatsapp).forEach(addNum);
+  }
+  if (typeof USER_MEMORY !== "undefined" && USER_MEMORY) {
+    Object.keys(USER_MEMORY).forEach(addNum);
+  }
+  return Array.from(set);
+}
+
 let holidayCronInterval = null;
 let HOLIDAY_CRON_RUNNING = false;
 
@@ -527,12 +542,11 @@ async function checkHolidaysForAllUsers(sock) {
   if (HOLIDAY_CRON_RUNNING) return;
   HOLIDAY_CRON_RUNNING = true;
   try {
-    const waUsers = Object.keys(STATS.users?.whatsapp || {});
-    if (waUsers.length === 0) return;
+    const phones = getAllKnownPhones();
+    if (phones.length === 0) return;
+    console.log(`[HOLIDAY] Scan de ${phones.length} utilisateurs connus...`);
 
-    for (const phone of waUsers) {
-      if (!/^\d{6,}$/.test(phone)) continue;
-
+    for (const phone of phones) {
       try {
         const tz = getUserTimezone(phone);
         const di = getDateInfo(tz);
@@ -542,15 +556,14 @@ async function checkHolidaysForAllUsers(sock) {
         const hour = parseInt(di.hour, 10);
         if (hour < HOLIDAY_SEND_HOUR_START || hour > HOLIDAY_SEND_HOUR_END) continue;
 
-        const localKey = `${phone}:${h.key}:${di.dateKey}`;
-        const redisKey = `aither:holiday:${phone}:${h.key}:${di.dateKey}`;
+        // v2 pour forcer un nouvel envoi propre à 1h00
+        const localKey = `v2:${phone}:${h.key}:${di.dateKey}`;
+        const redisKey = `aither:holiday:v2:${phone}:${h.key}:${di.dateKey}`;
 
         // 1) Déjà marqué en RAM ? STOP
         if (HOLIDAY_SENT_MEM[localKey]) continue;
-
         // 2) Déjà envoyé localement (/data) ? STOP
         if (HOLIDAY_SENT_LOCAL[localKey]) continue;
-
         // 3) Déjà envoyé dans Upstash ? STOP + synchronise local
         const alreadyRedis = await upstashGet(redisKey);
         if (alreadyRedis === "1") {
@@ -565,23 +578,21 @@ async function checkHolidaysForAllUsers(sock) {
         const wish = getHolidayGreeting(h, lang, di.year);
         if (!wish) continue;
 
-        // 🔒 Verrou RAM AVANT envoi (empêche tout double envoi pendant await)
+        // 🔒 VERROU AVANT ENVOI : garantit 1 seule tentative max (anti-spam absolu)
         HOLIDAY_SENT_MEM[localKey] = true;
+        HOLIDAY_SENT_LOCAL[localKey] = true;
+        saveHolidaySent();
+        await upstashSet(redisKey, "1");
 
         const isMinuit = hour === 0;
-        console.log(`[HOLIDAY] ${isMinuit ? "🎯 Minuit" : "🔄 Fallback"} → ${h.key} pour ${phone.slice(-4)} (TZ: ${tz}, ${di.timeStr})`);
+        console.log(`[HOLIDAY] ${isMinuit ? "🎯 Minuit" : "🚀 Envoi"} → ${h.key} pour ${phone.slice(-4)} (TZ: ${tz}, ${di.timeStr})`);
 
         try {
           await sendMessageSafe(sock, jid, { text: wish });
-          // ✅ Succès → on grave localement + Upstash
-          HOLIDAY_SENT_LOCAL[localKey] = true;
-          saveHolidaySent();
-          await upstashSet(redisKey, "1");
-          console.log(`[HOLIDAY] ✅ Envoyé et marqué → ${phone.slice(-4)}`);
+          console.log(`[HOLIDAY] ✅ Envoyé → ${phone.slice(-4)}`);
         } catch (sendErr) {
-          // ❌ Échec d'envoi → on libère le verrou pour retry au prochain tick
-          delete HOLIDAY_SENT_MEM[localKey];
-          console.log(`[HOLIDAY] Échec envoi ${phone.slice(-4)}: ${sendErr.message}`);
+          // ❌ Échec : on NE supprime PAS le verrou (pas de retry en boucle)
+          console.log(`[HOLIDAY] ⚠️ Échec envoi ${phone.slice(-4)}: ${sendErr.message} (pas de retry pour éviter le spam)`);
         }
       } catch (e) {
         console.log(`[HOLIDAY] Erreur ${phone.slice(-4)}: ${e.message}`);
@@ -596,7 +607,7 @@ async function checkHolidaysForAllUsers(sock) {
 
 function startHolidayCron(sock) {
   if (holidayCronInterval) return;
-  console.log("🎄 Cron vœux de fêtes démarré (A+B : minuit prioritaire + fallback jusqu'à 08h59, check toutes les 60s)");
+  console.log("🎄 Cron vœux démarré (01h00 → 08h59, anti-spam 3 couches actif)");
   checkHolidaysForAllUsers(sock);
   holidayCronInterval = setInterval(() => checkHolidaysForAllUsers(sock), 60000);
 }
@@ -605,7 +616,7 @@ function stopHolidayCron() {
   if (holidayCronInterval) {
     clearInterval(holidayCronInterval);
     holidayCronInterval = null;
-    console.log("🎄 Cron vœux de fêtes arrêté");
+    console.log("🎄 Cron vœux arrêté");
   }
 }
 
@@ -1259,7 +1270,7 @@ async function processSingleMessage(sock, msg) {
     const jid = msg.key.remoteJid;
     const altJid = msg.key.remoteJidAlt || msg.key.participantAlt;
     const replyJid = jid.endsWith("@lid") && altJid && altJid.endsWith("@s.whatsapp.net") ? altJid : jid;
-    const phone = replyJid.split('@')[0];
+    const phone = replyJid.split('@')[0].replace(/[^0-9]/g, '');
     trackUser('whatsapp', phone);
     const m = unwrapMessage(msg);
     if (!m) { await stopTyping(); return; }
